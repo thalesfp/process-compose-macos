@@ -1,102 +1,160 @@
+# Publishes a signed and notarized DMG for tags vX.Y.Z, and a prerelease for vX.Y.Z-rc.N.
+#
+# Secrets in the "release" environment:
+#   DEVELOPER_ID_CERTIFICATE           Developer ID Application certificate and key, .p12 as base64
+#   DEVELOPER_ID_CERTIFICATE_PASSWORD  password of the .p12
+#   NOTARY_KEY                         App Store Connect team key, text of the .p8
+#   NOTARY_KEY_ID                      ID of that key
+#   NOTARY_ISSUER_ID                   issuer ID of the team
+#   TAP_DEPLOY_KEY                     private deploy key with write access to homebrew-process-compose-macos
 name: Release
 
 on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
 jobs:
-  release:
+  test:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
-      - name: Check tag format
+      - name: Check the tag
         run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "tag $GITHUB_REF_NAME is not a plain vX.Y.Z release tag" >&2
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "::error::$GITHUB_REF_NAME is not a vX.Y.Z or vX.Y.Z-rc.N tag"
             exit 1
           fi
-          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
 
-      - name: Import the Developer ID certificate into a temporary keychain
+      - name: Test
+        run: make test
+
+  release:
+    needs: test
+    runs-on: macos-latest
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: write
+    outputs:
+      sha256: ${{ steps.publish.outputs.sha256 }}
+    env:
+      APP: build/Process Compose.app
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Import the signing certificate
         env:
-          CERT_P12_BASE64: ${{ secrets.DEVELOPER_ID_APP_CERT_P12 }}
-          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_APP_CERT_PASSWORD }}
+          CERTIFICATE: ${{ secrets.DEVELOPER_ID_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD }}
         run: |
-          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
-          echo "KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD" >> "$GITHUB_ENV"
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          certificate="$RUNNER_TEMP/certificate.p12"
+          password=$(uuidgen)
 
-          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
-          echo "$CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$certificate"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          rm "$certificate"
 
-          KEYCHAIN_PATH="$RUNNER_TEMP/release.keychain-db"
-          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -t 3600 -u "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$CERT_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain
-          rm -f "$CERT_PATH"
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "::error::The certificate is not a valid Developer ID Application certificate"
+            exit 1
+          fi
+          echo "CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Prepare the notarization key
+        env:
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+        run: |
+          printf '%s\n' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          echo "NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
 
       - name: Build and sign the app
-        env:
-          PROCESS_COMPOSE_MACOS_VERSION: ${{ env.VERSION }}
-          CODESIGN_IDENTITY: ${{ secrets.DEVELOPER_ID_APP_IDENTITY }}
-        run: ./Scripts/bundle.sh
-
-      - name: Notarize
-        env:
-          APPSTORE_CONNECT_API_KEY_BASE64: ${{ secrets.APPSTORE_CONNECT_API_KEY_P8 }}
-          APPSTORE_CONNECT_API_KEY_ID: ${{ secrets.APPSTORE_CONNECT_API_KEY_ID }}
-          APPSTORE_CONNECT_ISSUER_ID: ${{ secrets.APPSTORE_CONNECT_ISSUER_ID }}
         run: |
-          KEY_PATH="$RUNNER_TEMP/appstore-connect.p8"
-          echo "$APPSTORE_CONNECT_API_KEY_BASE64" | base64 --decode > "$KEY_PATH"
+          version="${GITHUB_REF_NAME#v}"
+          echo "DMG=$RUNNER_TEMP/process-compose-macos-$version.dmg" >> "$GITHUB_ENV"
+          PROCESS_COMPOSE_MACOS_VERSION="${version%-rc.*}" make app
 
-          SUBMIT_ZIP="$RUNNER_TEMP/process-compose-signed.zip"
-          ditto -c -k --keepParent "build/Process Compose.app" "$SUBMIT_ZIP"
+      - name: Check that the app starts
+        run: Scripts/check-app.sh "$APP"
 
-          xcrun notarytool submit "$SUBMIT_ZIP" \
-            --key "$KEY_PATH" \
-            --key-id "$APPSTORE_CONNECT_API_KEY_ID" \
-            --issuer "$APPSTORE_CONNECT_ISSUER_ID" \
-            --wait
-
-          xcrun stapler staple "build/Process Compose.app"
-          rm -f "$KEY_PATH" "$SUBMIT_ZIP"
-
-      - name: Package the release artifact
+      - name: Notarize the app and the disk image
+        env:
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
-          ARTIFACT="process-compose-macos-${VERSION}.zip"
-          echo "ARTIFACT=$ARTIFACT" >> "$GITHUB_ENV"
-          ditto -c -k --keepParent "build/Process Compose.app" "$ARTIFACT"
-          echo "ARTIFACT_SHA256=$(shasum -a 256 "$ARTIFACT" | cut -d ' ' -f1)" >> "$GITHUB_ENV"
+          Scripts/notarize.sh "$APP"
+          Scripts/make-dmg.sh "$APP" "$DMG"
+          codesign --timestamp --sign "$CODESIGN_IDENTITY" "$DMG"
+          Scripts/notarize.sh "$DMG"
 
-      - name: Remove the temporary keychain
+      - name: Check that Gatekeeper accepts the download
+        run: |
+          spctl --assess --type execute --verbose "$APP"
+          spctl --assess --type open --context context:primary-signature --verbose "$DMG"
+
+      - name: Publish the release
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          name=$(basename "$DMG")
+          shasum -a 256 "$name" > "$name.sha256"
+          echo "sha256=$(cut -d ' ' -f 1 "$name.sha256")" >> "$GITHUB_OUTPUT"
+
+          options=(--verify-tag --generate-notes --title "Process Compose ${GITHUB_REF_NAME#v}")
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "$name" "$name.sha256" --repo "$GITHUB_REPOSITORY" "${options[@]}"
+
+      - name: Delete the signing files
         if: always()
-        run: security delete-keychain "$KEYCHAIN_PATH" || true
-
-      - name: Create the GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" "$ARTIFACT" --title "$GITHUB_REF_NAME" --generate-notes
-
-      - name: Bump the Homebrew cask
-        env:
-          GH_TOKEN: ${{ secrets.TAP_REPO_PAT }}
         run: |
-          TAP_DIR="$RUNNER_TEMP/homebrew-process-compose-macos"
-          gh repo clone thalesfp/homebrew-process-compose-macos "$TAP_DIR" -- -q
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/certificate.p12"
 
-          CASK="$TAP_DIR/Casks/process-compose-macos.rb"
-          sed -i '' \
-            -e "s/version \".*\"/version \"${VERSION}\"/" \
-            -e "s/sha256 \".*\"/sha256 \"${ARTIFACT_SHA256}\"/" \
-            "$CASK"
+  cask:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc.') }}
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: thalesfp/homebrew-process-compose-macos
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
 
-          cd "$TAP_DIR"
-          git config user.name "process-compose-macos release"
-          git config user.email "actions@users.noreply.github.com"
-          git commit -am "Update process-compose-macos to ${VERSION}"
+      - name: Update the Homebrew cask
+        env:
+          SHA256: ${{ needs.release.outputs.sha256 }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cask=Casks/process-compose-macos.rb
+          sed -i -e "s/^  version \".*\"/  version \"$version\"/" -e "s/^  sha256 \".*\"/  sha256 \"$SHA256\"/" "$cask"
+          grep -qF "version \"$version\"" "$cask"
+          grep -qF "sha256 \"$SHA256\"" "$cask"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Update process-compose-macos to $version"
           git push

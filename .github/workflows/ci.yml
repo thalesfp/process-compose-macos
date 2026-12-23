@@ -23,3 +23,14 @@ jobs:
 
       - name: Test
         run: swift test
+
+  app:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build the app and the disk image
+        run: make dmg
+
+      - name: Check that the app starts
+        run: Scripts/check-app.sh "build/Process Compose.app"

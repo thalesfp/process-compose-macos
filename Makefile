@@ -2,6 +2,7 @@
 
 APP_NAME := $(shell ./Scripts/bundle.sh --name)
 APP := build/$(APP_NAME)
+DMG := build/process-compose-macos.dmg
 INSTALL_DIR := /Applications
 # Every identifier this app has shipped under, so a rename does not leave the copy
 # installed under the previous name behind.
@@ -34,6 +35,10 @@ icon: ## Redraw AppIcon.icns from Scripts/make-icon.swift
 .PHONY: app
 app: ## Assemble the .app into build/
 	./Scripts/bundle.sh
+
+.PHONY: dmg
+dmg: app ## Build a disk image of the app into build/
+	./Scripts/make-dmg.sh "$(APP)" "$(DMG)"
 
 .PHONY: install
 install: app ## Build and copy the app to /Applications

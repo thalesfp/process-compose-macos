@@ -10,14 +10,19 @@ Unofficial project. Not affiliated with or endorsed by process-compose.
 
 ## Requirements
 
-- macOS 15 or later
+- Apple silicon Mac with macOS 15 or later
 - process-compose, either already running with its REST API reachable or installed for the app to start
 
 ## Install
 
+With Homebrew:
+
 ```
 brew install thalesfp/process-compose-macos/process-compose-macos
 ```
+
+Or download the latest DMG from [Releases](https://github.com/thalesfp/process-compose-macos/releases/latest),
+open it and drag Process Compose to Applications.
 
 ## Build
 
@@ -26,6 +31,7 @@ make build     # debug build
 make test      # ProcessComposeCore test suite
 make run       # run without bundling
 make app       # assemble the .app into build/
+make dmg       # build a disk image of the app into build/
 make install   # build and copy the app to /Applications
 ```
 
