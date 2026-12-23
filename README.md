@@ -27,7 +27,9 @@ You need an Apple silicon Mac with macOS 15 or later.
 With [Homebrew](https://brew.sh):
 
 ```sh
-brew install thalesfp/process-compose-macos/process-compose-macos
+brew tap thalesfp/process-compose-macos
+brew trust --cask thalesfp/process-compose-macos/process-compose-macos
+brew install --cask process-compose-macos
 ```
 
 Or download the latest DMG from [Releases](https://github.com/thalesfp/process-compose-macos/releases/latest), open it and drag Process Compose to Applications.
